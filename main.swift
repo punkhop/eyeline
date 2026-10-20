@@ -7,6 +7,7 @@
 import AppKit
 import ScreenCaptureKit
 import CoreMedia
+import AVFoundation
 
 func log(_ msg: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
@@ -43,58 +44,70 @@ let callApps: [CallApp] = [
             autoFrame: true),
 ]
 
-// Finds the biggest video tile in a frame of the call window: the tallest band of rows that are
-// mostly not the window's background color, then the columns inside that band that are.
-func findTile(in surface: IOSurface) -> CGRect? {
-    IOSurfaceLock(surface, .readOnly, nil)
-    defer { IOSurfaceUnlock(surface, .readOnly, nil) }
-    let w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface)
-    let bpr = IOSurfaceGetBytesPerRow(surface)
-    let base = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
-    guard w > 100, h > 100 else { return nil }
-    let step = max(1, min(w, h) / 160)
-    let gw = w / step, gh = h / step
+// Finds the video tile in a snapshot of the call window. Everything the window's background color
+// reaches from the window's edges is "outside"; what's left are islands — Chrome's toolbars, the
+// buttons, the video tile. The tile is the biggest island that doesn't run edge to edge.
+func findTile(in image: CGImage) -> CGRect? {
+    let gw = 240, gh = max(60, Int(Double(gw) * Double(image.height) / Double(image.width)))
+    var buf = [UInt8](repeating: 0, count: gw * gh * 4)
+    guard let ctx = CGContext(data: &buf, width: gw, height: gh, bitsPerComponent: 8, bytesPerRow: gw * 4,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+    // buf row 0 is the top of the image.
+    func px(_ i: Int) -> (Int, Int, Int) { (Int(buf[i * 4]), Int(buf[i * 4 + 1]), Int(buf[i * 4 + 2])) }
 
-    func px(_ gx: Int, _ gy: Int) -> (Int, Int, Int) {
-        let p = base + (gy * step) * bpr + (gx * step) * 4
-        return (Int(p[2]), Int(p[1]), Int(p[0]))
-    }
-    // Background = the color down the left edge of the window.
+    // Background = the color just inside the left edge, middle half of the window.
     var rs = [Int](), gs = [Int](), bs = [Int]()
-    for gy in stride(from: gh / 4, to: gh * 3 / 4, by: 2) { let c = px(1, gy); rs.append(c.0); gs.append(c.1); bs.append(c.2) }
+    let bx = max(1, gw * 3 / 100)
+    for y in (gh / 4)..<(gh * 3 / 4) { let c = px(y * gw + bx); rs.append(c.0); gs.append(c.1); bs.append(c.2) }
     rs.sort(); gs.sort(); bs.sort()
     let bg = (rs[rs.count / 2], gs[gs.count / 2], bs[bs.count / 2])
+    let n = gw * gh
+    var isBg = [Bool](repeating: false, count: n)
+    for i in 0..<n { let c = px(i); isBg[i] = abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) <= 9 }
 
-    var grid = [Bool](repeating: false, count: gw * gh)
-    for gy in 0..<gh { for gx in 0..<gw {
-        let c = px(gx, gy)
-        grid[gy * gw + gx] = abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) > 24
-    } }
-
-    // Rows where at least 40% of the width is content; take the tallest run.
-    var best = (start: 0, len: 0), runStart = -1
-    for gy in 0...gh {
-        var filled = false
-        if gy < gh { var n = 0; for gx in 0..<gw where grid[gy * gw + gx] { n += 1 }; filled = Double(n) / Double(gw) > 0.4 }
-        if filled { if runStart < 0 { runStart = gy } }
-        else if runStart >= 0 { if gy - runStart > best.len { best = (runStart, gy - runStart) }; runStart = -1 }
+    func neighbors(_ i: Int) -> [Int] {
+        let x = i % gw, y = i / gw
+        var r = [Int]()
+        if x > 0 { r.append(i - 1) }; if x < gw - 1 { r.append(i + 1) }
+        if y > 0 { r.append(i - gw) }; if y < gh - 1 { r.append(i + gw) }
+        return r
     }
-    guard best.len > gh / 5 else { return nil }
 
-    // Columns inside that band that are mostly content.
-    var left = -1, right = -1
-    for gx in 0..<gw {
-        var n = 0
-        for gy in best.start..<(best.start + best.len) where grid[gy * gw + gx] { n += 1 }
-        if Double(n) / Double(best.len) > 0.6 { if left < 0 { left = gx }; right = gx }
+    var outside = [Bool](repeating: false, count: n)
+    var queue = [Int]()
+    for i in 0..<n {
+        let x = i % gw, y = i / gw
+        if (x == 0 || y == 0 || x == gw - 1 || y == gh - 1) && isBg[i] { outside[i] = true; queue.append(i) }
     }
-    guard left >= 0, right - left > gw / 5 else { return nil }
+    var head = 0
+    while head < queue.count {
+        let i = queue[head]; head += 1
+        for j in neighbors(i) where !outside[j] && isBg[j] { outside[j] = true; queue.append(j) }
+    }
 
-    // Pull in a hair so the tile's rounded corners don't show.
-    let inset = 0.006
-    let r = CGRect(x: Double(left) / Double(gw) + inset, y: Double(best.start) / Double(gh) + inset,
-                   width: Double(right - left + 1) / Double(gw) - inset * 2, height: Double(best.len) / Double(gh) - inset * 2)
-    return r
+    var seen = outside
+    var best: (rect: CGRect, score: Double)?
+    for s in 0..<n where !seen[s] {
+        var l = s % gw, r = l, t = s / gw, b = t
+        queue = [s]; head = 0; seen[s] = true
+        while head < queue.count {
+            let i = queue[head]; head += 1
+            let x = i % gw, y = i / gw
+            l = min(l, x); r = max(r, x); t = min(t, y); b = max(b, y)
+            for j in neighbors(i) where !seen[j] { seen[j] = true; queue.append(j) }
+        }
+        let w = r - l + 1, h = b - t + 1
+        guard w >= gw / 8, h >= gh / 10 else { continue }
+        let edgeToEdge = l <= 1 && r >= gw - 2
+        let score = Double(w * h) * (edgeToEdge ? 0.05 : 1)
+        let inset = 0.004
+        let rect = CGRect(x: Double(l) / Double(gw) + inset, y: Double(t) / Double(gh) + inset,
+                          width: Double(w) / Double(gw) - inset * 2, height: Double(h) / Double(gh) - inset * 2)
+        if best == nil || score > best!.score { best = (rect, score) }
+    }
+    return best?.rect
 }
 
 final class VideoView: NSView {
@@ -104,32 +117,41 @@ final class VideoView: NSView {
     var onResize: (() -> Void)?
     private var panStart: NSPoint?
     private var cropAtPanStart = CGRect.zero
+    let display = AVSampleBufferDisplayLayer()
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        display.frame = bounds
+        CATransaction.commit()
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        layer?.contentsGravity = .resizeAspect    // never cut the edges off
+        display.videoGravity = .resizeAspect      // never cut the edges off
+        layer?.addSublayer(display)
         layer?.cornerRadius = 12
         layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]  // round the bottom only
         layer?.masksToBounds = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ surface: IOSurface) {
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        layer?.contents = surface
-        CATransaction.commit()
+    func show(_ sb: CMSampleBuffer) {
+        if let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true), CFArrayGetCount(atts) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(atts, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        if display.sampleBufferRenderer.status == .failed { display.sampleBufferRenderer.flush() }
+        display.sampleBufferRenderer.enqueue(sb)
     }
 
-    func clear() { layer?.contents = nil }
+    func clear() { display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
 
-    // CALayer's contentsRect has its origin at the bottom-left; the crop is stored top-left.
-    private func applyCrop() {
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        layer?.contentsRect = CGRect(x: crop.minX, y: 1 - crop.maxY, width: crop.width, height: crop.height)
-        CATransaction.commit()
-    }
+    var onCropApplied: ((CGRect) -> Void)?
+    private func applyCrop() { onCropApplied?(crop) }
 
     private func clamp(_ r: CGRect) -> CGRect {
         let w = min(max(r.width, 0.05), 1), h = min(max(r.height, 0.05), 1)
@@ -185,7 +207,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var statusItem: NSStatusItem!
     var stream: SCStream?
     var current: (app: CallApp, window: SCWindow)?
-    var latest: IOSurface?
+    var detecting = false
     var auto = true
     var lastSeen = ""
 
@@ -209,6 +231,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         view.onManualCrop = { [weak self] in self?.auto = false; self?.fitPanelToCrop() }
         view.onReset = { [weak self] in self?.auto = true; self?.frameTile() }
         view.onResize = { [weak self] in self?.pinTop() }
+        view.onCropApplied = { [weak self] _ in self?.reconfigure() }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Eyeline")
@@ -261,12 +284,27 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     }
 
     func frameTile() {
-        guard let cur = current else { return }
-        var target = CGRect(x: 0, y: 0, width: 1, height: 1)
-        if cur.app.autoFrame, let s = latest, let tile = findTile(in: s) { target = tile }
+        guard let cur = current, !detecting else { return }
+        guard cur.app.autoFrame else { apply(CGRect(x: 0, y: 0, width: 1, height: 1)); return }
+        detecting = true
+        let c = SCStreamConfiguration()
+        c.width = 480; c.height = max(120, Int(480 * cur.window.frame.height / cur.window.frame.width))
+        c.showsCursor = false
+        SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: cur.window), configuration: c) { [weak self] img, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.detecting = false
+                guard self.auto, self.current?.window.windowID == cur.window.windowID, let img else { return }
+                self.apply(findTile(in: img) ?? CGRect(x: 0, y: 0, width: 1, height: 1))
+            }
+        }
+    }
+
+    func apply(_ target: CGRect) {
         let c = view.crop
         if abs(c.minX - target.minX) + abs(c.minY - target.minY) + abs(c.width - target.width) + abs(c.height - target.height) > 0.02 {
             view.crop = target
+            log("framed \(String(format: "x %.2f y %.2f w %.2f h %.2f", target.minX, target.minY, target.width, target.height))")
         }
         fitPanelToCrop()
     }
@@ -317,11 +355,19 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         rebuildMenu()
     }
 
+    // Captures only the cropped part of the window, pixel for pixel, so nothing is scaled twice.
     func config(for win: SCWindow) -> SCStreamConfiguration {
         let c = SCStreamConfiguration()
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
-        c.width = Int(win.frame.width * scale)
-        c.height = Int(win.frame.height * scale)
+        let scale = NSScreen.screens.first { $0.frame.intersects(win.frame) }?.backingScaleFactor ?? 1
+        let k = view.crop
+        let src = CGRect(x: k.minX * win.frame.width, y: k.minY * win.frame.height,
+                         width: k.width * win.frame.width, height: k.height * win.frame.height).integral
+        c.sourceRect = src
+        c.width = max(2, Int(src.width * scale))
+        c.height = max(2, Int(src.height * scale))
+        c.scalesToFit = false
+        c.captureResolution = .best
+        if let name = NSScreen.main?.colorSpace?.cgColorSpace?.name { c.colorSpaceName = name }
         c.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         c.pixelFormat = kCVPixelFormatType_32BGRA
         c.showsCursor = false
@@ -347,7 +393,6 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     func stop() {
         stream?.stopCapture { _ in }
         stream = nil
-        latest = nil
         view.clear()
     }
 
@@ -355,11 +400,8 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         guard type == .screen,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int,
-              SCFrameStatus(rawValue: raw) == .complete,
-              let pb = CMSampleBufferGetImageBuffer(sb),
-              let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
-        latest = surface
-        view.show(surface)
+              SCFrameStatus(rawValue: raw) == .complete else { return }
+        view.show(sb)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
