@@ -8,7 +8,9 @@ import AppKit
 import ScreenCaptureKit
 import CoreMedia
 import AVFoundation
+import CoreImage
 import ServiceManagement
+import Vision
 
 func log(_ msg: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
@@ -29,6 +31,10 @@ struct CallApp {
 let chromeIDs = ["com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary"]
 
 let callApps: [CallApp] = [
+    // The helper window from Eyeline's Chrome add-on: the other person's own video stream, clean.
+    CallApp(key: "helper", label: "Google Meet",
+            matches: { chromeIDs.contains($0.owningApplication?.bundleIdentifier ?? "") && ($0.title ?? "").hasPrefix("Eyeline video ") && !($0.title ?? "").hasSuffix("idle") },
+            autoFrame: false),
     CallApp(key: "zoom", label: "Zoom",
             matches: { $0.owningApplication?.bundleIdentifier == "us.zoom.xos" && ($0.title ?? "").contains("Meeting") },
             autoFrame: true),
@@ -52,24 +58,43 @@ func close(_ a: CGRect, _ b: CGRect) -> Bool {
     abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height) < 0.03
 }
 
-func findTile(in image: CGImage) -> CGRect? {
-    let gw = 240, gh = max(60, Int(Double(gw) * Double(image.height) / Double(image.width)))
+func findTiles(in image: CGImage) -> [CGRect] {
+    let gw = 400, gh = max(100, Int(Double(gw) * Double(image.height) / Double(image.width)))
     var buf = [UInt8](repeating: 0, count: gw * gh * 4)
     guard let ctx = CGContext(data: &buf, width: gw, height: gh, bitsPerComponent: 8, bytesPerRow: gw * 4,
                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: gw, height: gh))
     // buf row 0 is the top of the image.
     func px(_ i: Int) -> (Int, Int, Int) { (Int(buf[i * 4]), Int(buf[i * 4 + 1]), Int(buf[i * 4 + 2])) }
+    let n = gw * gh
+    // Floating windows can come with a see-through margin; only the opaque part is the window.
+    var opaque = [Bool](repeating: false, count: n)
+    var ol = gw, or = -1, ot = gh, ob = -1
+    for i in 0..<n where buf[i * 4 + 3] > 200 {
+        opaque[i] = true
+        let x = i % gw, y = i / gw
+        ol = min(ol, x); or = max(or, x); ot = min(ot, y); ob = max(ob, y)
+    }
+    guard or - ol > 20, ob - ot > 20 else { return [] }
+    let ow = or - ol + 1, oh = ob - ot + 1
 
-    // Background = the color down both side edges, below the browser toolbars.
+    // Background = the color down both side edges of the window, below the browser toolbars.
     var rs = [Int](), gs = [Int](), bs = [Int]()
-    for x in [1, gw - 2] { for y in (gh * 3 / 10)..<(gh * 9 / 10) { let c = px(y * gw + x); rs.append(c.0); gs.append(c.1); bs.append(c.2) } }
+    for x in [ol + 1, or - 1] { for y in (ot + oh * 3 / 10)..<(ot + oh * 9 / 10) where opaque[y * gw + x] {
+        let c = px(y * gw + x); rs.append(c.0); gs.append(c.1); bs.append(c.2)
+    } }
+    guard !rs.isEmpty else { return [] }
     rs.sort(); gs.sort(); bs.sort()
     let bg = (rs[rs.count / 2], gs[gs.count / 2], bs[bs.count / 2])
-    let n = gw * gh
     var isBg = [Bool](repeating: false, count: n)
-    for i in 0..<n { let c = px(i); isBg[i] = abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) <= 9 }
+    for i in 0..<n {
+        let c = px(i)
+        isBg[i] = !opaque[i] || abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) <= 9
+        // The window's own 1-pixel border would join everything that comes near it.
+        let x = i % gw, y = i / gw
+        if x <= ol + 1 || x >= or - 1 || y >= ob - 1 { isBg[i] = true }
+    }
 
     func neighbors(_ i: Int) -> [Int] {
         let x = i % gw, y = i / gw
@@ -92,7 +117,7 @@ func findTile(in image: CGImage) -> CGRect? {
     }
 
     var seen = outside
-    var best: (rect: CGRect, score: Double)?
+    var tiles = [(rect: CGRect, score: Double)]()
     for s in 0..<n where !seen[s] {
         var l = s % gw, r = l, t = s / gw, b = t
         queue = [s]; head = 0; seen[s] = true
@@ -103,18 +128,94 @@ func findTile(in image: CGImage) -> CGRect? {
             for j in neighbors(i) where !seen[j] { seen[j] = true; queue.append(j) }
         }
         let w = r - l + 1, h = b - t + 1
-        guard w >= gw / 8, h >= gh / 10 else { continue }
+        guard w >= ow / 6, h >= oh / 6 else { continue }   // buttons and badges are smaller than any video
         let aspect = Double(w) / Double(h) * Double(image.width) / Double(gw) * Double(gh) / Double(image.height)
         guard aspect > 0.5, aspect < 3 else { continue }
-        let edgeToEdge = l <= 1 && r >= gw - 2
+        let edgeToEdge = l <= ol + 3 && r >= or - 3
         let score = Double(w * h) * (edgeToEdge ? 0.05 : 1)
         let inset = 0.004
         let rect = CGRect(x: Double(l) / Double(gw) + inset, y: Double(t) / Double(gh) + inset,
                           width: Double(w) / Double(gw) - inset * 2, height: Double(h) / Double(gh) - inset * 2)
-        if best == nil || score > best!.score { best = (rect, score) }
+        tiles.append((rect, score))
     }
-    return best?.rect
+    return tiles.sorted { $0.score > $1.score }.map(\.rect)
 }
+
+// The tile to show is the other person's: skip any tile whose label is you (your Mac account's name,
+// "You") or your own presentation ("You are presenting"). If only your own tile is there, show it.
+let ownName: String = {
+    let parts = NSFullUserName().lowercased().split(separator: " ")
+    guard let first = parts.first else { return "\u{0}" }
+    return parts.count > 1 ? "\(first) \(parts[1].prefix(3))" : String(first)
+}()
+
+// 0 = someone else, 1 = your own video, 2 = your own presentation.
+func whose(_ texts: [String]) -> Int {
+    let t = texts.joined(separator: " ").lowercased()
+    if t.contains("you are presenting") { return 2 }
+    if t.contains(ownName) || t.contains("(you") || texts.contains(where: { $0.lowercased() == "you" }) { return 1 }
+    return 0
+}
+
+func pickTile(in image: CGImage) -> (tile: CGRect?, debug: [(CGRect, String, Bool)]) {
+    let tiles = findTiles(in: image)
+    guard !tiles.isEmpty else { return (nil, []) }
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = false
+    try? VNImageRequestHandler(cgImage: image).perform([req])
+    let texts: [(CGPoint, String)] = (req.results ?? []).compactMap { o in
+        guard let s = o.topCandidates(1).first?.string else { return nil }
+        let b = o.boundingBox
+        return (CGPoint(x: b.midX, y: 1 - b.midY), s)   // Vision is bottom-left; tiles are top-left
+    }
+    // Tiles come biggest first. A tile belongs to whoever is named in its bottom-left corner — that's
+    // where Meet and Zoom put the name — so your small self-view inside the client's tile doesn't count.
+    let ranked = tiles.map { t -> (CGRect, Int, String) in
+        let inside = texts.filter { t.contains($0.0) }
+        let corner = inside
+            .filter { $0.0.y > t.minY + t.height * 0.8 && $0.0.x < t.minX + t.width * 0.5 }
+            .min { hypot($0.0.x - t.minX, $0.0.y - t.maxY) < hypot($1.0.x - t.minX, $1.0.y - t.maxY) }
+        let all = inside.map(\.1)
+        let rank = all.joined(separator: " ").lowercased().contains("you are presenting") ? 2
+                 : corner.map { whose([$0.1]) } ?? 0
+        return (t, rank, "label: \(corner?.1 ?? "-") | " + all.joined(separator: " / "))
+    }
+    let pick = ranked.min { $0.1 < $1.1 }?.0
+    return (pick, ranked.map { ($0.0, "rank \($0.1): \($0.2)", $0.1 > 0) })
+}
+
+// Debug mode (touch ~/Library/Logs/Eyeline-debug): saves what Eyeline saw and picked.
+func saveDebug(_ image: CGImage, _ debug: [(CGRect, String, Bool)], _ pick: CGRect?) {
+    let w = CGFloat(image.width), h = CGFloat(image.height)
+    let out = NSImage(size: NSSize(width: w, height: h))
+    out.lockFocus()
+    NSImage(cgImage: image, size: out.size).draw(in: NSRect(x: 0, y: 0, width: w, height: h))
+    for (r, text, mine) in debug {
+        let rect = NSRect(x: r.minX * w, y: (1 - r.maxY) * h, width: r.width * w, height: r.height * h)
+        (r == pick ? NSColor.green : mine ? NSColor.red : NSColor.yellow).setStroke()
+        let p = NSBezierPath(rect: rect); p.lineWidth = 3; p.stroke()
+        log("tile \(String(format: "%.2f %.2f %.2f %.2f", r.minX, r.minY, r.width, r.height)) mine=\(mine) picked=\(r == pick) text: \(text)")
+    }
+    out.unlockFocus()
+    if let tiff = out.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: "/tmp/eyeline-debug.png"))
+        // Keep a numbered copy whenever the picture changes shape or the pick moves.
+        let key = "\(image.width)x\(image.height) \(pick.map { String(format: "%.2f %.2f %.2f %.2f", $0.minX, $0.minY, $0.width, $0.height) } ?? "-")"
+        if key != lastDebugKey {
+            lastDebugKey = key
+            debugCount += 1
+            try? FileManager.default.createDirectory(atPath: "/tmp/eyeline-debug", withIntermediateDirectories: true)
+            try? png.write(to: URL(fileURLWithPath: String(format: "/tmp/eyeline-debug/%03d.png", debugCount)))
+            log("debug \(debugCount): \(key)")
+        }
+    }
+}
+
+var lastDebugKey = ""
+var lastCandidates = ""
+var debugCount = 0
+let debugMode = FileManager.default.fileExists(atPath: NSHomeDirectory() + "/Library/Logs/Eyeline-debug")
 
 final class VideoView: NSView {
     var crop = CGRect(x: 0, y: 0, width: 1, height: 1) { didSet { applyCrop() } }
@@ -214,6 +315,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var stream: SCStream?
     var current: (app: CallApp, window: SCWindow)?
     var detecting = false
+    var lastShownSave = Date.distantPast
     var pending: CGRect?
     var auto = true
     var paused = false
@@ -323,22 +425,51 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func frameTile() {
         guard let cur = current, !detecting else { return }
+        if cur.app.key == "helper" { apply(helperCrop(cur.window) ?? CGRect(x: 0, y: 0, width: 1, height: 1)); return }
         guard cur.app.autoFrame else { apply(CGRect(x: 0, y: 0, width: 1, height: 1)); return }
         detecting = true
         let c = SCStreamConfiguration()
-        c.width = 480; c.height = max(120, Int(480 * cur.window.frame.height / cur.window.frame.width))
+        c.width = 1000; c.height = max(200, Int(1000 * cur.window.frame.height / cur.window.frame.width))
         c.showsCursor = false
-        SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: cur.window), configuration: c) { [weak self] img, _ in
+        SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: cur.window), configuration: c) { [weak self] img, err in
+            guard let img else {
+                if debugMode { log("snapshot failed: \(err?.localizedDescription ?? "?")") }
+                DispatchQueue.main.async { self?.detecting = false }; return
+            }
+            let (tile, debug) = pickTile(in: img)
+            if debugMode { log("read \(img.width)x\(img.height): \(debug.count) tiles, pick \(tile.map { String(format: "%.2f %.2f %.2f %.2f", $0.minX, $0.minY, $0.width, $0.height) } ?? "none")") }     // runs off the main thread; text reading takes a moment
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.detecting = false
-                guard self.auto, self.current?.window.windowID == cur.window.windowID, let img,
-                      let tile = findTile(in: img) else { return }   // nothing found: keep the last framing
+                guard self.auto, self.current?.window.windowID == cur.window.windowID,
+                      let tile else { return }   // nothing found: keep the last framing
+                if debugMode { saveDebug(img, debug, tile) }
                 // Only move after two reads agree, so resizing the call window doesn't make it jump.
-                if let prev = self.pending, close(prev, tile) { self.apply(tile) }
+                if let prev = self.pending, close(prev, tile) {
+                    self.apply(tile)
+                }
                 self.pending = tile
             }
         }
+    }
+
+    // The helper window's title reads "Eyeline video 1280x720@1 v1280x720": the page's size in CSS
+    // pixels, Chrome's pixel ratio, and the video's own size. The page sits at the bottom of the
+    // window under Chrome's thin title strip; the video is centered in it.
+    func helperCrop(_ win: SCWindow) -> CGRect? {
+        let parts = (win.title ?? "").split(separator: " ")
+        guard parts.count >= 4, let at = parts[2].split(separator: "@").first,
+              let dpr = Double(parts[2].split(separator: "@").last ?? ""),
+              case let page = at.split(separator: "x").compactMap({ Double($0) }), page.count == 2,
+              case let vid = parts[3].dropFirst().split(separator: "x").compactMap({ Double($0) }), vid.count == 2,
+              win.frame.width > 0, win.frame.height > 0 else { return nil }
+        let scale = Double(NSScreen.screens.first { $0.frame.intersects(win.frame) }?.backingScaleFactor ?? 1)
+        let pw = page[0] * dpr / scale, ph = page[1] * dpr / scale          // page size in points
+        let fit = min(pw / vid[0], ph / vid[1])
+        let vw = vid[0] * fit, vh = vid[1] * fit
+        let x = (win.frame.width - pw) / 2 + (pw - vw) / 2
+        let y = (win.frame.height - ph) + (ph - vh) / 2
+        return CGRect(x: x / win.frame.width, y: y / win.frame.height, width: vw / win.frame.width, height: vh / win.frame.height)
     }
 
     func apply(_ target: CGRect) {
@@ -360,8 +491,13 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
             var found: (CallApp, SCWindow)?
             for app in callApps {
                 let candidates = content.windows.filter(app.matches)
-                // Floating windows first, then the biggest.
+                if debugMode && !candidates.isEmpty {
+                    let d = candidates.map { "\($0.windowID) pid \($0.owningApplication?.processID ?? 0) on \($0.isOnScreen) layer \($0.windowLayer) \(Int($0.frame.width))x\(Int($0.frame.height))" }.joined(separator: ", ")
+                    if d != lastCandidates { lastCandidates = d; log("candidates \(app.label): \(d)") }
+                }
+                // On-screen windows first (a minimized one shows nothing), then floating ones, then the biggest.
                 if let best = candidates.max(by: { a, b in
+                    if a.isOnScreen != b.isOnScreen { return b.isOnScreen }
                     if (a.windowLayer != 0) != (b.windowLayer != 0) { return b.windowLayer != 0 }
                     return a.frame.width * a.frame.height < b.frame.width * b.frame.height
                 }) { found = (app, best); break }
@@ -376,7 +512,9 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
             return
         }
         if let cur = current, cur.window.windowID == win.windowID {
-            if cur.window.frame.size != win.frame.size { current = (app, win); reconfigure() }
+            let resized = cur.window.frame.size != win.frame.size
+            if resized || cur.window.title != win.title { current = (app, win) }
+            if resized { reconfigure() }
             return
         }
         stop()
@@ -438,6 +576,14 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
               let raw = attachments.first?[.status] as? Int,
               SCFrameStatus(rawValue: raw) == .complete else { return }
         view.show(sb)
+        if debugMode, Date().timeIntervalSince(lastShownSave) > 3, let pb = CMSampleBufferGetImageBuffer(sb) {
+            lastShownSave = Date()
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+                let rep = NSBitmapImageRep(cgImage: cg)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-shown.png"))
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
