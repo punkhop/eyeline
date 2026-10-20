@@ -1,11 +1,30 @@
 {
   "manifest_version": 3,
   "name": "Eyeline for Google Meet",
-  "version": "0.2",
+  "version": "0.3",
   "description": "Sends the other person's Meet video to the Eyeline app, which shows it under your webcam.",
-  "content_scripts": [{
-    "matches": ["https://meet.google.com/*"],
-    "js": ["eyeline.js"],
-    "run_at": "document_idle"
-  }]
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "eyeline.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "action": {
+    "default_title": "Eyeline",
+    "default_icon": {
+      "16": "icon16.png",
+      "32": "icon32.png"
+    }
+  }
 }

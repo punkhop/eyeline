@@ -427,6 +427,83 @@ final class AddonServer {
     }
 }
 
+
+// "Show me": your own camera in a matching frameless window right beside the other person, flush with
+// the top of the screen and mirrored the way Meet shows you. It comes straight from the camera, so
+// it's full quality. An external camera (your Cam Link) wins over the built-in one.
+final class SelfView {
+    let panel: NSPanel
+    let session = AVCaptureSession()
+    let preview: AVCaptureVideoPreviewLayer
+    var aspect: CGFloat = 16 / 9
+
+    init() {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        let v = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
+        v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor.black.cgColor
+        v.layer?.cornerRadius = 12
+        v.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        v.layer?.masksToBounds = true
+        preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspect
+        preview.frame = v.bounds
+        preview.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        v.layer?.addSublayer(preview)
+        panel.contentView = v
+    }
+
+    func camera() -> AVCaptureDevice? {
+        let found = AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .builtInWideAngleCamera],
+                                                     mediaType: .video, position: .unspecified).devices
+        return found.first { $0.deviceType == .external } ?? found.first
+    }
+
+    func start(_ ready: @escaping () -> Void) {
+        AVCaptureDevice.requestAccess(for: .video) { ok in
+            DispatchQueue.main.async {
+                guard ok else { log("camera not allowed"); return }
+                guard let dev = self.camera(), let input = try? AVCaptureDeviceInput(device: dev) else { log("no camera"); return }
+                self.session.beginConfiguration()
+                self.session.inputs.forEach { self.session.removeInput($0) }
+                if self.session.canAddInput(input) { self.session.addInput(input) }
+                self.session.commitConfiguration()
+                if let c = self.preview.connection, c.isVideoMirroringSupported {
+                    c.automaticallyAdjustsVideoMirroring = false
+                    c.isVideoMirrored = true
+                }
+                let d = CMVideoFormatDescriptionGetDimensions(dev.activeFormat.formatDescription)
+                if d.width > 0, d.height > 0 { self.aspect = CGFloat(d.width) / CGFloat(d.height) }
+                log("showing you: \(dev.localizedName) \(d.width)x\(d.height)")
+                DispatchQueue.global().async { self.session.startRunning() }
+                ready()
+            }
+        }
+    }
+
+    func stop() {
+        panel.orderOut(nil)
+        DispatchQueue.global().async { self.session.stopRunning() }
+    }
+
+    // Same height as the other person's window, just to its right; on its own, top center.
+    func place(beside other: NSRect?) {
+        guard let s = NSScreen.main?.frame else { return }
+        let h = other?.height ?? 270, w = (h * aspect).rounded()
+        let x = other.map { $0.maxX + 6 } ?? s.midX - w / 2
+        let f = NSRect(x: x, y: s.maxY - h, width: w, height: h)
+        if f != panel.frame { panel.setFrame(f, display: true) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+}
+
 final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDelegate {
     var panel: NSPanel!
     var view: VideoView!
@@ -444,6 +521,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var addonFrames = 0
     var addonAspect: CGFloat = 0
     var addonIdleLast = Date.distantPast
+    var me: SelfView?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let screen = NSScreen.main!.frame
@@ -481,6 +559,22 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
             if let self, self.addonActive, Date().timeIntervalSince(self.addonLast) > 2 { self.endAddon("frames stopped") }
         }
 
+        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: panel, queue: .main) { [weak self] _ in self?.placeMe() }
+        }
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.placeMe() }
+        if UserDefaults.standard.bool(forKey: "showMe") { toggleMe() }
+        // Debug: what the top of the screen looks like, so it can be checked from another machine.
+        if debugMode {
+            Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+                guard let s = NSScreen.main?.frame else { return }
+                SCScreenshotManager.captureImage(in: CGRect(x: s.midX - 1400, y: 0, width: 2800, height: 600)) { img, _ in
+                    guard let img else { return }
+                    try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-top.png"))
+                }
+            }
+        }
+
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in if self?.auto == true { self?.frameTile() } }
         scan()
@@ -495,6 +589,10 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         menu.addItem(.separator())
         menu.addItem(withTitle: "Move to top center", action: #selector(recenter), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Frame automatically", action: #selector(resetCrop), keyEquivalent: "").target = self
+        let showMe = NSMenuItem(title: "Show me", action: #selector(toggleMe), keyEquivalent: "")
+        showMe.target = self
+        showMe.state = me != nil ? .on : .off
+        menu.addItem(showMe)
         menu.addItem(withTitle: paused ? "Resume" : "Pause", action: #selector(togglePause), keyEquivalent: "").target = self
         menu.addItem(.separator())
         let login = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -510,6 +608,18 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         paused.toggle()
         if paused { stop(); current = nil; endAddon("paused"); panel.orderOut(nil) } else { scan() }
         rebuildMenu()
+    }
+
+    @objc func toggleMe() {
+        if let m = me { m.stop(); me = nil }
+        else { let m = SelfView(); me = m; m.start { [weak self] in self?.placeMe() } }
+        UserDefaults.standard.set(me != nil, forKey: "showMe")
+        rebuildMenu()
+    }
+
+    func placeMe() {
+        guard let me, me.session.isRunning || me.panel.isVisible else { return }
+        me.place(beside: panel.isVisible ? panel.frame : nil)
     }
 
     @objc func toggleLogin() {
