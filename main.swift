@@ -8,6 +8,7 @@ import AppKit
 import ScreenCaptureKit
 import CoreMedia
 import AVFoundation
+import ServiceManagement
 
 func log(_ msg: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
@@ -215,7 +216,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var detecting = false
     var pending: CGRect?
     var auto = true
-    var lastSeen = ""
+    var paused = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let screen = NSScreen.main!.frame
@@ -229,7 +230,6 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         panel.isOpaque = false
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
-        panel.sharingType = .none           // keep it out of your own screen shares
         panel.setFrameAutosaveName("EyelinePanel")
         view = VideoView(frame: panel.contentView!.bounds)
         view.autoresizingMask = [.width, .height]
@@ -241,6 +241,10 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Eyeline")
+        if !UserDefaults.standard.bool(forKey: "loginItemSet") {
+            try? SMAppService.mainApp.register()
+            UserDefaults.standard.set(true, forKey: "loginItemSet")
+        }
         rebuildMenu()
 
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan() }
@@ -250,15 +254,43 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func rebuildMenu() {
         let menu = NSMenu()
-        let state = NSMenuItem(title: current.map { "Showing \($0.app.label)" } ?? "Waiting for a call…", action: nil, keyEquivalent: "")
+        let status = paused ? "Paused" : current.map { "Showing \($0.app.label)" } ?? "Waiting for a call…"
+        let state = NSMenuItem(title: status, action: nil, keyEquivalent: "")
         state.isEnabled = false
         menu.addItem(state)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Move to top center", action: #selector(recenter), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Frame automatically", action: #selector(resetCrop), keyEquivalent: "").target = self
+        menu.addItem(withTitle: paused ? "Resume" : "Pause", action: #selector(togglePause), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        let login = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
+        login.target = self
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(login)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Eyeline", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+    }
+
+    @objc func togglePause() {
+        paused.toggle()
+        if paused { stop(); current = nil; panel.orderOut(nil) } else { scan() }
+        rebuildMenu()
+    }
+
+    @objc func toggleLogin() {
+        let svc = SMAppService.mainApp
+        do { if svc.status == .enabled { try svc.unregister() } else { try svc.register() } }
+        catch { log("open at login: \(error.localizedDescription)") }
+        rebuildMenu()
+    }
+
+    // Opening Eyeline again (Spotlight, Raycast, the Applications folder) brings the video back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if paused { togglePause() }
+        recenter()
+        if current != nil { panel.orderFrontRegardless() }
+        return false
     }
 
     @objc func recenter() {
@@ -318,18 +350,13 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     }
 
     func scan() {
+        guard !paused else { return }
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { [weak self] content, error in
             guard let self else { return }
             guard let content else {
                 if let error { log("no window list: \(error.localizedDescription)") }
                 return
             }
-            let seen = content.windows
-                .filter { (chromeIDs + ["us.zoom.xos", "com.apple.FaceTime"]).contains($0.owningApplication?.bundleIdentifier ?? "") && $0.frame.height > 100 }
-                .map { "\($0.owningApplication!.bundleIdentifier) layer \($0.windowLayer) |\($0.title ?? "")| \(Int($0.frame.width))x\(Int($0.frame.height))" }
-                .sorted().joined(separator: "\n")
-            if seen != self.lastSeen { self.lastSeen = seen; log("windows:\n" + seen) }
-
             var found: (CallApp, SCWindow)?
             for app in callApps {
                 let candidates = content.windows.filter(app.matches)
