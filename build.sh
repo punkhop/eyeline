@@ -15,6 +15,8 @@ if [ ! -f AppIcon.icns ]; then
   iconutil -c icns -o AppIcon.icns "$tmp/AppIcon.iconset"
 fi
 cp AppIcon.icns "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Library/LaunchAgents"
+cp LaunchAgents/net.g27.eyeline.agent.plist "$app/Contents/Library/LaunchAgents/"
 swiftc -O -o "$app/Contents/MacOS/Eyeline" main.swift
 codesign --force --sign "Apple Development: rockflip@gmail.com (P2G39B87HS)" "$app"
 touch "$app"

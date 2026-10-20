@@ -212,6 +212,7 @@ func saveDebug(_ image: CGImage, _ debug: [(CGRect, String, Bool)], _ pick: CGRe
 var lastDebugKey = ""
 var lastCandidates = ""
 var debugCount = 0
+let debugCI = CIContext()
 let debugMode = FileManager.default.fileExists(atPath: NSHomeDirectory() + "/Library/Logs/Eyeline-debug")
 
 final class VideoView: NSView {
@@ -330,6 +331,8 @@ final class AddonServer {
     private var listener: NWListener?
     private var pool: CVPixelBufferPool?
     private var poolKey = ""
+    private var active: ObjectIdentifier?
+    private var activeLast = Date.distantPast
 
     func start() {
         let ws = NWProtocolWebSocket.Options()
@@ -361,8 +364,18 @@ final class AddonServer {
             if err != nil { c.cancel(); return }
             if let data, let meta = ctx?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
                 switch meta.opcode {
-                case .binary: if let (sb, size) = self.sampleBuffer(data) { self.onFrame?(sb, size) }
-                case .text: if String(decoding: data, as: UTF8.self) == "idle" { self.onIdle?() }
+                case .binary:
+                    // With two Meet tabs open, stay on the one already showing; another takes over only
+                    // once the first has sent nothing for two seconds.
+                    let id = ObjectIdentifier(c), now = Date()
+                    if id != self.active && now.timeIntervalSince(self.activeLast) < 2 { break }
+                    if id != self.active { log("add-on: showing tab \(id.hashValue)") }
+                    if let (sb, size) = self.sampleBuffer(data) { self.active = id; self.activeLast = now; self.onFrame?(sb, size) }
+                case .text:
+                    let id = ObjectIdentifier(c)
+                    if String(decoding: data, as: UTF8.self) == "idle", id == self.active || Date().timeIntervalSince(self.activeLast) >= 2 {
+                        self.onIdle?()
+                    }
                 case .close: log("add-on disconnected"); c.cancel(); return
                 default: break
                 }
@@ -525,6 +538,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         panel.isOpaque = false
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
+        panel.sharingType = .none          // keep Eyeline out of your screen shares where macOS allows it
         panel.setFrameAutosaveName("EyelinePanel")
         view = VideoView(frame: panel.contentView!.bounds)
         view.autoresizingMask = [.width, .height]
@@ -536,9 +550,12 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Eyeline")
-        if !UserDefaults.standard.bool(forKey: "loginItemSet") {
-            try? SMAppService.mainApp.register()
-            UserDefaults.standard.set(true, forKey: "loginItemSet")
+        // Opens at login through a launch agent that also reopens Eyeline if it ever crashes mid-call.
+        // (Earlier versions used a plain login item; move those over.)
+        if !UserDefaults.standard.bool(forKey: "loginAgentSet") {
+            if SMAppService.mainApp.status == .enabled { try? SMAppService.mainApp.unregister() }
+            do { try loginAgent.register() } catch { log("open at login: \(error.localizedDescription)") }
+            UserDefaults.standard.set(true, forKey: "loginAgentSet")
         }
         rebuildMenu()
 
@@ -556,7 +573,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
                 guard let s = NSScreen.main?.frame else { return }
                 SCScreenshotManager.captureImage(in: CGRect(x: s.midX - 1400, y: 0, width: 2800, height: 600)) { img, _ in
                     guard let img else { return }
-                    try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-top.png"))
+                    autoreleasepool { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-top.png")) }
                 }
             }
         }
@@ -583,7 +600,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         menu.addItem(.separator())
         let login = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        login.state = loginAgent.status == .enabled ? .on : .off
         menu.addItem(login)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Eyeline", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -606,7 +623,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     }
 
     @objc func toggleLogin() {
-        let svc = SMAppService.mainApp
+        let svc = loginAgent
         do { if svc.status == .enabled { try svc.unregister() } else { try svc.register() } }
         catch { log("open at login: \(error.localizedDescription)") }
         rebuildMenu()
@@ -738,9 +755,11 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     func saveShown(_ sb: CMSampleBuffer) {
         guard Date().timeIntervalSince(lastShownSave) > 3, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         lastShownSave = Date()
-        let ci = CIImage(cvPixelBuffer: pb)
-        if let cg = CIContext().createCGImage(ci, from: ci.extent) {
-            try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-shown.png"))
+        autoreleasepool {
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = debugCI.createCGImage(ci, from: ci.extent) {
+                try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-shown.png"))
+            }
         }
     }
 
@@ -849,6 +868,28 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("stream stopped: \(error.localizedDescription)")
         DispatchQueue.main.async { self.stream = nil; self.current = nil }
+    }
+}
+
+// One Eyeline at a time. The copy the launch agent runs is the one that gets reopened after a crash, so a
+// copy opened by hand hands over to it; a launch-agent copy waits briefly for a hand-opened one to leave.
+let loginAgent = SMAppService.agent(plistName: "net.g27.eyeline.agent.plist")
+let fromAgent = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "net.g27.eyeline.agent"
+func otherCopies() -> [NSRunningApplication] {
+    NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "net.g27.eyeline")
+        .filter { $0.processIdentifier != getpid() }
+}
+if fromAgent {
+    for _ in 0..<30 where !otherCopies().isEmpty { usleep(100_000) }
+    otherCopies().forEach { $0.terminate() }
+} else {
+    if !otherCopies().isEmpty { exit(0) }
+    if loginAgent.status == .enabled {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["kickstart", "gui/\(getuid())/net.g27.eyeline.agent"]
+        try? p.run(); p.waitUntilExit()
+        if p.terminationStatus == 0 { exit(0) }
     }
 }
 
