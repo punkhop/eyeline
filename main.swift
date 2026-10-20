@@ -11,6 +11,7 @@ import AVFoundation
 import CoreImage
 import ServiceManagement
 import Vision
+import Network
 
 func log(_ msg: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
@@ -31,10 +32,6 @@ struct CallApp {
 let chromeIDs = ["com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary"]
 
 let callApps: [CallApp] = [
-    // The helper window from Eyeline's Chrome add-on: the other person's own video stream, clean.
-    CallApp(key: "helper", label: "Google Meet",
-            matches: { chromeIDs.contains($0.owningApplication?.bundleIdentifier ?? "") && ($0.title ?? "").hasPrefix("Eyeline video ") && !($0.title ?? "").hasSuffix("idle") },
-            autoFrame: false),
     CallApp(key: "zoom", label: "Zoom",
             matches: { $0.owningApplication?.bundleIdentifier == "us.zoom.xos" && ($0.title ?? "").contains("Meeting") },
             autoFrame: true),
@@ -308,6 +305,128 @@ final class VideoView: NSView {
     }
 }
 
+
+// The Eyeline Chrome add-on sends the other person's Meet video here, frame by frame, over a private
+// connection that only this Mac can reach. Each frame is a 32-byte header (size, pixel layout,
+// color) and the pixel planes exactly as Chrome decoded them, so nothing is scaled or re-compressed.
+final class AddonServer {
+    static let port: NWEndpoint.Port = 47231
+    var onFrame: ((CMSampleBuffer, CGSize) -> Void)?
+    var onIdle: (() -> Void)?
+    private let queue = DispatchQueue(label: "eyeline.addon")
+    private var listener: NWListener?
+    private var pool: CVPixelBufferPool?
+    private var poolKey = ""
+
+    func start() {
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = true
+        ws.maximumMessageSize = 64 << 20
+        // Only Meet pages may send video; any other site is turned away.
+        ws.setClientRequestHandler(queue) { _, headers in
+            let origin = headers.first { $0.name.lowercased() == "origin" }?.value ?? ""
+            return NWProtocolWebSocket.Response(status: origin == "https://meet.google.com" ? .accept : .reject,
+                                                subprotocol: nil, additionalHeaders: nil)
+        }
+        let params = NWParameters.tcp
+        params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: Self.port)
+        params.allowLocalEndpointReuse = true
+        do { listener = try NWListener(using: params) } catch { log("add-on listener failed: \(error)"); return }
+        listener?.newConnectionHandler = { [weak self] c in
+            log("add-on connected")
+            c.start(queue: self?.queue ?? .main)
+            self?.receive(c)
+        }
+        listener?.stateUpdateHandler = { if case .failed(let e) = $0 { log("add-on listener: \(e)") } }
+        listener?.start(queue: queue)
+    }
+
+    private func receive(_ c: NWConnection) {
+        c.receiveMessage { [weak self] data, ctx, _, err in
+            guard let self else { return }
+            if err != nil { c.cancel(); return }
+            if let data, let meta = ctx?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
+                switch meta.opcode {
+                case .binary: if let (sb, size) = self.sampleBuffer(data) { self.onFrame?(sb, size) }
+                case .text: if String(decoding: data, as: UTF8.self) == "idle" { self.onIdle?() }
+                case .close: log("add-on disconnected"); c.cancel(); return
+                default: break
+                }
+            }
+            self.receive(c)
+        }
+    }
+
+    private func sampleBuffer(_ data: Data) -> (CMSampleBuffer, CGSize)? {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (CMSampleBuffer, CGSize)? in
+            guard raw.count >= 32 else { return nil }
+            func u32(_ at: Int) -> Int { Int(UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self))) }
+            guard u32(0) == 0x45594c31 else { return nil }
+            let w = u32(4), h = u32(8), format = u32(12), matrix = u32(16), full = u32(20) == 1
+            let cw = (w + 1) / 2, ch = (h + 1) / 2
+            let need = format == 2 ? w * h * 4 : w * h + cw * ch * 2
+            guard w > 0, h > 0, w <= 8192, h <= 8192, raw.count >= 32 + need else { return nil }
+            let src = raw.baseAddress! + 32
+            let pf = format == 2 ? kCVPixelFormatType_32BGRA
+                : full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            guard let pb = makeBuffer(w, h, pf) else { return nil }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            func copyRows(_ plane: Int, _ from: UnsafeRawPointer, _ rowBytes: Int, _ rows: Int) {
+                let dst = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!, stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+                for y in 0..<rows { memcpy(dst + y * stride, from + y * rowBytes, rowBytes) }
+            }
+            if format == 2 {
+                let dst = CVPixelBufferGetBaseAddress(pb)!, stride = CVPixelBufferGetBytesPerRow(pb)
+                for y in 0..<h { memcpy(dst + y * stride, src + y * w * 4, w * 4) }
+            } else {
+                copyRows(0, src, w, h)
+                let chroma = src + w * h
+                if format == 1 {
+                    copyRows(1, chroma, cw * 2, ch)
+                } else {
+                    // I420 keeps blue and red in separate planes; the display wants them interleaved.
+                    let u = chroma.assumingMemoryBound(to: UInt8.self), v = u + cw * ch
+                    let dst = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
+                    let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+                    for y in 0..<ch {
+                        let row = dst + y * stride, ur = u + y * cw, vr = v + y * cw
+                        for x in 0..<cw { row[2 * x] = ur[x]; row[2 * x + 1] = vr[x] }
+                    }
+                }
+                let m = matrix == 1 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : matrix == 2 ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_601_4
+                let p = matrix == 1 ? kCVImageBufferColorPrimaries_ITU_R_709_2 : matrix == 2 ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_SMPTE_C
+                CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, m, .shouldPropagate)
+                CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, p, .shouldPropagate)
+                CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+            }
+            var desc: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &desc)
+            guard let desc else { return nil }
+            var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+            var sb: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb)
+            return sb.map { ($0, CGSize(width: w, height: h)) }
+        }
+    }
+
+    private func makeBuffer(_ w: Int, _ h: Int, _ pf: OSType) -> CVPixelBuffer? {
+        let key = "\(w)x\(h)/\(pf)"
+        if key != poolKey {
+            let attrs: [CFString: Any] = [kCVPixelBufferPixelFormatTypeKey: pf, kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h,
+                                          kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            pool = nil
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pool)
+            poolKey = key
+        }
+        guard let pool else { return nil }
+        var pb: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)
+        return pb
+    }
+}
+
 final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDelegate {
     var panel: NSPanel!
     var view: VideoView!
@@ -319,6 +438,12 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var pending: CGRect?
     var auto = true
     var paused = false
+    let addon = AddonServer()
+    var addonActive = false
+    var addonLast = Date.distantPast
+    var addonFrames = 0
+    var addonAspect: CGFloat = 0
+    var addonIdleLast = Date.distantPast
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let screen = NSScreen.main!.frame
@@ -349,6 +474,13 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         }
         rebuildMenu()
 
+        addon.onFrame = { [weak self] sb, size in DispatchQueue.main.async { self?.showAddon(sb, size) } }
+        addon.onIdle = { [weak self] in DispatchQueue.main.async { self?.addonIdleLast = Date(); self?.endAddon("no video") } }
+        addon.start()
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            if let self, self.addonActive, Date().timeIntervalSince(self.addonLast) > 2 { self.endAddon("frames stopped") }
+        }
+
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan() }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in if self?.auto == true { self?.frameTile() } }
         scan()
@@ -356,7 +488,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func rebuildMenu() {
         let menu = NSMenu()
-        let status = paused ? "Paused" : current.map { "Showing \($0.app.label)" } ?? "Waiting for a call…"
+        let status = paused ? "Paused" : addonActive ? "Showing Google Meet" : current.map { "Showing \($0.app.label)" } ?? "Waiting for a call…"
         let state = NSMenuItem(title: status, action: nil, keyEquivalent: "")
         state.isEnabled = false
         menu.addItem(state)
@@ -376,7 +508,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     @objc func togglePause() {
         paused.toggle()
-        if paused { stop(); current = nil; panel.orderOut(nil) } else { scan() }
+        if paused { stop(); current = nil; endAddon("paused"); panel.orderOut(nil) } else { scan() }
         rebuildMenu()
     }
 
@@ -391,7 +523,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if paused { togglePause() }
         recenter()
-        if current != nil { panel.orderFrontRegardless() }
+        if current != nil || addonActive { panel.orderFrontRegardless() }
         return false
     }
 
@@ -425,7 +557,6 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func frameTile() {
         guard let cur = current, !detecting else { return }
-        if cur.app.key == "helper" { apply(helperCrop(cur.window) ?? CGRect(x: 0, y: 0, width: 1, height: 1)); return }
         guard cur.app.autoFrame else { apply(CGRect(x: 0, y: 0, width: 1, height: 1)); return }
         detecting = true
         let c = SCStreamConfiguration()
@@ -453,25 +584,6 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         }
     }
 
-    // The helper window's title reads "Eyeline video 1280x720@1 v1280x720": the page's size in CSS
-    // pixels, Chrome's pixel ratio, and the video's own size. The page sits at the bottom of the
-    // window under Chrome's thin title strip; the video is centered in it.
-    func helperCrop(_ win: SCWindow) -> CGRect? {
-        let parts = (win.title ?? "").split(separator: " ")
-        guard parts.count >= 4, let at = parts[2].split(separator: "@").first,
-              let dpr = Double(parts[2].split(separator: "@").last ?? ""),
-              case let page = at.split(separator: "x").compactMap({ Double($0) }), page.count == 2,
-              case let vid = parts[3].dropFirst().split(separator: "x").compactMap({ Double($0) }), vid.count == 2,
-              win.frame.width > 0, win.frame.height > 0 else { return nil }
-        let scale = Double(NSScreen.screens.first { $0.frame.intersects(win.frame) }?.backingScaleFactor ?? 1)
-        let pw = page[0] * dpr / scale, ph = page[1] * dpr / scale          // page size in points
-        let fit = min(pw / vid[0], ph / vid[1])
-        let vw = vid[0] * fit, vh = vid[1] * fit
-        let x = (win.frame.width - pw) / 2 + (pw - vw) / 2
-        let y = (win.frame.height - ph) + (ph - vh) / 2
-        return CGRect(x: x / win.frame.width, y: y / win.frame.height, width: vw / win.frame.width, height: vh / win.frame.height)
-    }
-
     func apply(_ target: CGRect) {
         if !close(view.crop, target) {
             view.crop = target
@@ -480,8 +592,58 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         fitPanelToCrop()
     }
 
-    func scan() {
+    // Video from the add-on wins over everything: it's the other person's own stream. The window
+    // appears once a few frames are in, keeps its width, and changes shape only when the video does,
+    // so Meet stepping the quality up at the start of a call doesn't make it jump.
+    func showAddon(_ sb: CMSampleBuffer, _ size: CGSize) {
         guard !paused else { return }
+        addonLast = Date()
+        if !addonActive {
+            addonFrames += 1
+            if addonFrames < 10 { return }
+            stop(); current = nil
+            addonActive = true
+            addonAspect = 0
+            log("showing Google Meet from the add-on, \(Int(size.width))x\(Int(size.height))")
+            rebuildMenu()
+        }
+        let aspect = size.width / size.height
+        if abs(aspect - addonAspect) > 0.01 * aspect {
+            addonAspect = aspect
+            var f = panel.frame
+            let top = f.maxY
+            f.size.height = (f.width / aspect).rounded()
+            f.origin.y = top - f.size.height
+            panel.setFrame(f, display: true)
+            pinTop()
+        }
+        view.show(sb)
+        if !panel.isVisible { panel.orderFrontRegardless(); pinTop() }
+        if debugMode { saveShown(sb) }
+    }
+
+    func endAddon(_ why: String) {
+        addonFrames = 0
+        guard addonActive else { return }
+        addonActive = false
+        view.clear()
+        panel.orderOut(nil)
+        log("add-on stopped: \(why)")
+        rebuildMenu()
+        scan()
+    }
+
+    func saveShown(_ sb: CMSampleBuffer) {
+        guard Date().timeIntervalSince(lastShownSave) > 3, let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+        lastShownSave = Date()
+        let ci = CIImage(cvPixelBuffer: pb)
+        if let cg = CIContext().createCGImage(ci, from: ci.extent) {
+            try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-shown.png"))
+        }
+    }
+
+    func scan() {
+        guard !paused, !addonActive else { return }
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { [weak self] content, error in
             guard let self else { return }
             guard let content else {
@@ -489,7 +651,9 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
                 return
             }
             var found: (CallApp, SCWindow)?
-            for app in callApps {
+            // While the add-on says the other person has no camera on, Meet's own tile isn't worth showing.
+            let addonIdle = Date().timeIntervalSince(self.addonIdleLast) < 3
+            for app in callApps where !(addonIdle && app.key == "meet") {
                 let candidates = content.windows.filter(app.matches)
                 if debugMode && !candidates.isEmpty {
                     let d = candidates.map { "\($0.windowID) pid \($0.owningApplication?.processID ?? 0) on \($0.isOnScreen) layer \($0.windowLayer) \(Int($0.frame.width))x\(Int($0.frame.height))" }.joined(separator: ", ")
@@ -575,15 +739,9 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int,
               SCFrameStatus(rawValue: raw) == .complete else { return }
+        guard !addonActive else { return }
         view.show(sb)
-        if debugMode, Date().timeIntervalSince(lastShownSave) > 3, let pb = CMSampleBufferGetImageBuffer(sb) {
-            lastShownSave = Date()
-            let ci = CIImage(cvPixelBuffer: pb)
-            if let cg = CIContext().createCGImage(ci, from: ci.extent) {
-                let rep = NSBitmapImageRep(cgImage: cg)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/eyeline-shown.png"))
-            }
-        }
+        if debugMode { saveShown(sb) }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

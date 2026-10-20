@@ -1,12 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Eyeline for Google Meet",
-  "version": "0.1",
-  "description": "Plays the other person's Meet video in a helper window that the Eyeline app shows under your webcam.",
+  "version": "0.2",
+  "description": "Sends the other person's Meet video to the Eyeline app, which shows it under your webcam.",
   "content_scripts": [{
     "matches": ["https://meet.google.com/*"],
     "js": ["eyeline.js"],
-    "world": "MAIN",
     "run_at": "document_idle"
   }]
 }

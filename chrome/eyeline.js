@@ -1,11 +1,11 @@
-// Eyeline for Google Meet — plays the other person's live video in a small helper window
-// ("Eyeline video") that the Eyeline app shows frameless under the webcam. Their stream is used
-// directly, so there are no name labels, pin or menu icons, and no loss from screen-capturing Meet.
+// Eyeline for Google Meet — sends the other person's live video straight to the Eyeline app on
+// this Mac, which shows it frameless under the webcam. It's their own stream, frame for frame:
+// no name labels, pin or menu icons, no window, and nothing lost to screen-capturing Meet.
+// Runs in the add-on's private side of the page, which Meet's security rules let reach the app.
 (() => {
-  if (window.__eyeline) return;
-  window.__eyeline = true;
-
-  let popup = null, video = null, shownTrack = null, candidate = null, candidateHits = 0;
+  const PORT = 47231;
+  let ws = null, shownTrack = null, candidate = null, candidateHits = 0, reader = null, clone = null;
+  let stats = { frames: 0, dropped: 0, size: null, format: null };
 
   // Other people's tracks are labeled "remote video"; yours carries your camera's name.
   function remoteVideos() {
@@ -15,83 +15,88 @@
     });
   }
 
-  // The person Meet draws biggest is the one to show — in a call with several people that's the
-  // speaker. Switch only after the same person stays biggest for two checks in a row.
-  function pickVideo() {
+  // A shared screen is also "remote video"; Meet gives its tile zoom controls, which camera tiles
+  // don't have (the icon's name, so it holds in every language).
+  function isPresentation(v) {
+    const tile = v.closest('[data-participant-id]');
+    return !!tile && [...tile.querySelectorAll('i, span')].some(e => !e.childElementCount && e.textContent === 'zoom_in');
+  }
+
+  // The person Meet draws biggest is the one to show — in a call with several people that's the speaker.
+  function pickTrack() {
     const area = v => { const r = v.getBoundingClientRect(); return r.width * r.height; };
-    const best = remoteVideos().sort((a, b) => area(b) - area(a))[0];
-    return best || null;
+    const best = remoteVideos().filter(v => !isPresentation(v)).sort((a, b) => area(b) - area(a))[0];
+    return best?.srcObject.getVideoTracks()[0] || null;
   }
 
-  function openPopup() {
-    if (!popup || popup.closed) {
-      popup = window.open('', 'eyeline-video', 'popup=yes,width=960,height=540,left=4100,top=860');
-      video = null; shownTrack = null;
-      if (!popup) return null;
+  function connect() {
+    if (ws && ws.readyState <= 1) return;
+    ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+    ws.binaryType = 'arraybuffer';
+    const s = ws;
+    s.onclose = () => { if (ws === s) ws = null; };
+  }
+
+  // Each frame goes over as a 32-byte header and its pixel planes, exactly as Chrome decoded them.
+  const FORMATS = { I420: 0, NV12: 1, BGRA: 2, BGRX: 2 };
+  async function send(frame) {
+    try {
+      if (!ws || ws.readyState !== 1 || ws.bufferedAmount > 8e6) { stats.dropped++; return; }
+      let format = frame.format, opts = {};
+      if (!(format in FORMATS)) { format = 'BGRA'; opts = { format: 'BGRA' }; }
+      const w = frame.visibleRect.width, h = frame.visibleRect.height;
+      const size = frame.allocationSize(opts);
+      const buf = new ArrayBuffer(32 + size);
+      await frame.copyTo(new Uint8Array(buf, 32), opts);
+      const cs = frame.colorSpace || {};
+      const head = new DataView(buf);
+      head.setUint32(0, 0x45594c31);                 // "EYL1"
+      head.setUint32(4, w); head.setUint32(8, h);
+      head.setUint32(12, FORMATS[format]);
+      head.setUint32(16, cs.matrix === 'bt709' ? 1 : cs.matrix === 'bt2020-ncl' ? 2 : 0);
+      head.setUint32(20, cs.fullRange ? 1 : 0);
+      ws.send(buf);
+      stats.frames++; stats.size = [w, h]; stats.format = format;
+    } finally { frame.close(); }
+  }
+
+  async function play(track) {
+    if (reader) { reader.cancel().catch(() => {}); reader = null; }
+    clone?.stop(); clone = null;
+    shownTrack = track;
+    if (!track) return;
+    clone = track.clone();
+    const r = new MediaStreamTrackProcessor({ track: clone }).readable.getReader();
+    reader = r;
+    while (reader === r) {
+      const { value, done } = await r.read().catch(() => ({ done: true }));
+      if (done) break;
+      if (reader !== r) { value.close(); break; }
+      await send(value);
     }
-    const d = popup.document;
-    if (!video || !video.isConnected) {
-      // Meet's security rules forbid writing HTML as text, so build the page element by element.
-      if (!d.body) d.documentElement.appendChild(d.createElement('body'));
-      d.body.replaceChildren();
-      d.title = 'Eyeline video';
-      d.body.style.cssText = 'margin:0;background:#000;overflow:hidden';
-      video = d.createElement('video');
-      video.autoplay = true; video.muted = true; video.playsInline = true;
-      video.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000';
-      d.body.appendChild(video);
-      video.addEventListener('resize', fitPopup);
-      video.addEventListener('loadedmetadata', fitPopup);
-      popup.addEventListener('resize', report);
-      shownTrack = null;
-    }
-    return popup;
-  }
-
-  // Shape the helper window to the video at its own resolution, so nothing is scaled or letterboxed.
-  function fitPopup() {
-    if (!popup || popup.closed || !video.videoWidth) return;
-    // Size in screen pixels = CSS pixels x devicePixelRatio (which includes Chrome's zoom for Meet).
-    const dpr = popup.devicePixelRatio || 1;
-    const px = Math.min(video.videoWidth, 1920);
-    const w = Math.round(px / dpr), h = Math.round(w * video.videoHeight / video.videoWidth);
-    const dw = w - popup.innerWidth, dh = h - popup.innerHeight;
-    if (popup.innerWidth > 0 && (Math.abs(dw) > 2 || Math.abs(dh) > 2)) popup.resizeBy(dw, dh);
-    report();
-  }
-
-  // The window title tells the Eyeline app where the video sits inside the window.
-  function report() {
-    if (!popup || popup.closed) return;
-    const v = video && video.videoWidth ? ` v${video.videoWidth}x${video.videoHeight}` : " idle";
-    popup.document.title = `Eyeline video ${popup.innerWidth}x${popup.innerHeight}@${popup.devicePixelRatio}${v}`;
+    if (reader === r) { reader = null; shownTrack = null; }
   }
 
   function tick() {
-    const inCall = !!document.querySelector('[data-participant-id]');
-    if (!inCall) { if (popup && !popup.closed) popup.close(); popup = null; return; }
-    if (!openPopup()) return;   // blocked: waits for your next click in Meet
-    const v = pickVideo();
-    const track = v?.srcObject.getVideoTracks()[0] || null;
+    connect();
+    const track = pickTrack();
+    // No one's camera to show: say so every second, so Eyeline hides instead of showing Meet's tile.
+    if (!track) {
+      if (shownTrack) play(null);
+      if (ws?.readyState === 1) ws.send('idle');
+      return;
+    }
     if (track === shownTrack) { candidate = null; return; }
+    // Switch people only after the same one stays biggest for two checks in a row.
     if (track !== candidate) { candidate = track; candidateHits = 1; if (shownTrack) return; }
     else if (++candidateHits < 2) return;
-    shownTrack = track;
-    video.srcObject = track ? new popup.MediaStream([track]) : null;
-    report();
+    play(track);
   }
 
-  // Chrome only lets a page open a window right after a click; until Meet's pop-ups are allowed,
-  // the first click in the call opens it.
-  // For checking from the console: what the helper window is doing.
-  window.__eyelineState = () => popup && !popup.closed
-    ? { title: popup.document.title, video: video && [video.videoWidth, video.videoHeight], inner: [popup.innerWidth, popup.innerHeight],
-        outer: [popup.outerWidth, popup.outerHeight], at: [popup.screenX, popup.screenY], dpr: popup.devicePixelRatio }
-    : null;
-  window.__eyelineStop = () => { clearInterval(timer); if (popup && !popup.closed) popup.close(); window.__eyeline = false; };
-
-  document.addEventListener('pointerdown', () => { if (!popup || popup.closed) tick(); }, true);
-  let lastError = null;
-  const timer = setInterval(() => { try { tick(); } catch (e) { lastError = String(e.stack || e); } }, 1000);
-  window.__eyelineError = () => lastError;
+  // For checking from the console: what the add-on is sending.
+  document.documentElement.dataset.eyeline = 'on';
+  window.addEventListener('eyeline-state', () => {
+    document.documentElement.dataset.eyelineState = JSON.stringify({ ws: ws?.readyState ?? -1, ...stats, track: shownTrack?.label || null });
+  });
+  setInterval(() => { try { tick(); } catch (e) { stats.error = String(e); } }, 1000);
 })();
