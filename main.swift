@@ -332,6 +332,9 @@ final class AddonServer {
     private var pool: CVPixelBufferPool?
     private var poolKey = ""
     private var active: ObjectIdentifier?
+    private var open = Set<ObjectIdentifier>()
+    // A Meet tab with the add-on is connected, so Meet never needs screen-capturing.
+    var meetConnected: Bool { queue.sync { !open.isEmpty } }
     private var activeLast = Date.distantPast
 
     func start() {
@@ -351,6 +354,14 @@ final class AddonServer {
         do { listener = try NWListener(using: params) } catch { log("add-on listener failed: \(error)"); return }
         listener?.newConnectionHandler = { [weak self] c in
             log("add-on connected")
+            let id = ObjectIdentifier(c)
+            c.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready: self?.open.insert(id)
+                case .failed, .cancelled: self?.open.remove(id)
+                default: break
+                }
+            }
             c.start(queue: self?.queue ?? .main)
             self?.receive(c)
         }
@@ -772,8 +783,9 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
                 return
             }
             var found: (CallApp, SCWindow)?
-            // While the add-on says the other person has no camera on, Meet's own tile isn't worth showing.
-            let addonIdle = Date().timeIntervalSince(self.addonIdleLast) < 3
+            // With the add-on in the Meet tab, Eyeline only ever shows what the add-on sends: never a
+            // screen capture of Meet (its tiles have labels, and the window can vanish under it).
+            let addonIdle = Date().timeIntervalSince(self.addonIdleLast) < 3 || self.addon.meetConnected
             for app in callApps where !(addonIdle && app.key == "meet") {
                 let candidates = content.windows.filter(app.matches)
                 if debugMode && !candidates.isEmpty {
@@ -867,7 +879,14 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("stream stopped: \(error.localizedDescription)")
-        DispatchQueue.main.async { self.stream = nil; self.current = nil }
+        // The call window went away (closed, quit): hide instead of leaving a black window on top.
+        DispatchQueue.main.async {
+            self.stream = nil
+            self.current = nil
+            self.view.clear()
+            if !self.addonActive { self.panel.orderOut(nil) }
+            self.rebuildMenu()
+        }
     }
 }
 
