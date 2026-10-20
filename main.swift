@@ -47,6 +47,10 @@ let callApps: [CallApp] = [
 // Finds the video tile in a snapshot of the call window. Everything the window's background color
 // reaches from the window's edges is "outside"; what's left are islands — Chrome's toolbars, the
 // buttons, the video tile. The tile is the biggest island that doesn't run edge to edge.
+func close(_ a: CGRect, _ b: CGRect) -> Bool {
+    abs(a.minX - b.minX) + abs(a.minY - b.minY) + abs(a.width - b.width) + abs(a.height - b.height) < 0.03
+}
+
 func findTile(in image: CGImage) -> CGRect? {
     let gw = 240, gh = max(60, Int(Double(gw) * Double(image.height) / Double(image.width)))
     var buf = [UInt8](repeating: 0, count: gw * gh * 4)
@@ -57,10 +61,9 @@ func findTile(in image: CGImage) -> CGRect? {
     // buf row 0 is the top of the image.
     func px(_ i: Int) -> (Int, Int, Int) { (Int(buf[i * 4]), Int(buf[i * 4 + 1]), Int(buf[i * 4 + 2])) }
 
-    // Background = the color just inside the left edge, middle half of the window.
+    // Background = the color down both side edges, below the browser toolbars.
     var rs = [Int](), gs = [Int](), bs = [Int]()
-    let bx = max(1, gw * 3 / 100)
-    for y in (gh / 4)..<(gh * 3 / 4) { let c = px(y * gw + bx); rs.append(c.0); gs.append(c.1); bs.append(c.2) }
+    for x in [1, gw - 2] { for y in (gh * 3 / 10)..<(gh * 9 / 10) { let c = px(y * gw + x); rs.append(c.0); gs.append(c.1); bs.append(c.2) } }
     rs.sort(); gs.sort(); bs.sort()
     let bg = (rs[rs.count / 2], gs[gs.count / 2], bs[bs.count / 2])
     let n = gw * gh
@@ -100,6 +103,8 @@ func findTile(in image: CGImage) -> CGRect? {
         }
         let w = r - l + 1, h = b - t + 1
         guard w >= gw / 8, h >= gh / 10 else { continue }
+        let aspect = Double(w) / Double(h) * Double(image.width) / Double(gw) * Double(gh) / Double(image.height)
+        guard aspect > 0.5, aspect < 3 else { continue }
         let edgeToEdge = l <= 1 && r >= gw - 2
         let score = Double(w * h) * (edgeToEdge ? 0.05 : 1)
         let inset = 0.004
@@ -208,6 +213,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var stream: SCStream?
     var current: (app: CallApp, window: SCWindow)?
     var detecting = false
+    var pending: CGRect?
     var auto = true
     var lastSeen = ""
 
@@ -294,15 +300,17 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.detecting = false
-                guard self.auto, self.current?.window.windowID == cur.window.windowID, let img else { return }
-                self.apply(findTile(in: img) ?? CGRect(x: 0, y: 0, width: 1, height: 1))
+                guard self.auto, self.current?.window.windowID == cur.window.windowID, let img,
+                      let tile = findTile(in: img) else { return }   // nothing found: keep the last framing
+                // Only move after two reads agree, so resizing the call window doesn't make it jump.
+                if let prev = self.pending, close(prev, tile) { self.apply(tile) }
+                self.pending = tile
             }
         }
     }
 
     func apply(_ target: CGRect) {
-        let c = view.crop
-        if abs(c.minX - target.minX) + abs(c.minY - target.minY) + abs(c.width - target.width) + abs(c.height - target.height) > 0.02 {
+        if !close(view.crop, target) {
             view.crop = target
             log("framed \(String(format: "x %.2f y %.2f w %.2f h %.2f", target.minX, target.minY, target.width, target.height))")
         }
@@ -347,6 +355,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         stop()
         current = (app, win)
         auto = true
+        pending = nil
         view.crop = CGRect(x: 0, y: 0, width: 1, height: 1)
         log("showing \(app.label): |\(win.title ?? "")| layer \(win.windowLayer)")
         start()
