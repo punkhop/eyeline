@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Eyeline for Google Meet",
-  "version": "0.4",
+  "version": "0.5",
   "description": "Sends the other person's Meet video to the Eyeline app, which shows it under your webcam, at full quality while you work in other tabs.",
   "content_scripts": [
     {
