@@ -8,8 +8,11 @@
   let stats = { frames: 0, dropped: 0, size: null, format: null };
 
   // Other people's tracks are labeled "remote video"; yours carries your camera's name.
+  // When you switch away from the tab, Meet moves the call into its floating window, videos and all.
   function remoteVideos() {
-    return [...document.querySelectorAll('video')].filter(v => {
+    let pip = null;
+    try { pip = window.documentPictureInPicture?.window?.document || null; } catch {}
+    return [document, pip].filter(Boolean).flatMap(d => [...d.querySelectorAll('video')]).filter(v => {
       const t = v.srcObject?.getVideoTracks?.()[0];
       return t && t.readyState === 'live' && t.label === 'remote video' && v.videoWidth > 0;
     });

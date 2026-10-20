@@ -223,10 +223,23 @@ final class VideoView: NSView {
     private var cropAtPanStart = CGRect.zero
     let display = AVSampleBufferDisplayLayer()
 
+    // Your own camera tile ("Show me"), bottom right, about a quarter of the window's width.
+    var selfTile: SelfView? {
+        didSet {
+            oldValue?.preview.removeFromSuperlayer()
+            if let t = selfTile { layer?.addSublayer(t.preview) }
+            needsLayout = true
+        }
+    }
+
     override func layout() {
         super.layout()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         display.frame = bounds
+        if let t = selfTile {
+            let w = max(96, (bounds.width * 0.24).rounded()), h = (w / t.aspect).rounded(), inset: CGFloat = 10
+            t.preview.frame = CGRect(x: bounds.width - w - inset, y: inset, width: w, height: h)
+        }
         CATransaction.commit()
     }
 
@@ -428,36 +441,22 @@ final class AddonServer {
 }
 
 
-// "Show me": your own camera in a matching frameless window right beside the other person, flush with
-// the top of the screen and mirrored the way Meet shows you. It comes straight from the camera, so
-// it's full quality. An external camera (your Cam Link) wins over the built-in one.
+// "Show me": your own camera as a small tile in the corner of the other person's video, the way Meet
+// shows you. It comes straight from the camera, so it's full quality, and it's mirrored like a mirror.
+// An external camera (your Cam Link) wins over the built-in one.
 final class SelfView {
-    let panel: NSPanel
     let session = AVCaptureSession()
     let preview: AVCaptureVideoPreviewLayer
     var aspect: CGFloat = 16 / 9
 
     init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        let v = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
-        v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor.black.cgColor
-        v.layer?.cornerRadius = 12
-        v.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-        v.layer?.masksToBounds = true
         preview = AVCaptureVideoPreviewLayer(session: session)
-        preview.videoGravity = .resizeAspect
-        preview.frame = v.bounds
-        preview.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        v.layer?.addSublayer(preview)
-        panel.contentView = v
+        preview.videoGravity = .resizeAspectFill
+        preview.backgroundColor = NSColor.black.cgColor
+        preview.cornerRadius = 8
+        preview.masksToBounds = true
+        preview.borderWidth = 1
+        preview.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
     }
 
     func camera() -> AVCaptureDevice? {
@@ -489,18 +488,8 @@ final class SelfView {
     }
 
     func stop() {
-        panel.orderOut(nil)
+        preview.removeFromSuperlayer()
         DispatchQueue.global().async { self.session.stopRunning() }
-    }
-
-    // Same height as the other person's window, just to its right; on its own, top center.
-    func place(beside other: NSRect?) {
-        guard let s = NSScreen.main?.frame else { return }
-        let h = other?.height ?? 270, w = (h * aspect).rounded()
-        let x = other.map { $0.maxX + 6 } ?? s.midX - w / 2
-        let f = NSRect(x: x, y: s.maxY - h, width: w, height: h)
-        if f != panel.frame { panel.setFrame(f, display: true) }
-        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 }
 
@@ -521,6 +510,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var addonFrames = 0
     var addonAspect: CGFloat = 0
     var addonIdleLast = Date.distantPast
+    var addonIdleSince = Date.distantPast
     var me: SelfView?
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -553,16 +543,12 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         rebuildMenu()
 
         addon.onFrame = { [weak self] sb, size in DispatchQueue.main.async { self?.showAddon(sb, size) } }
-        addon.onIdle = { [weak self] in DispatchQueue.main.async { self?.addonIdleLast = Date(); self?.endAddon("no video") } }
+        addon.onIdle = { [weak self] in DispatchQueue.main.async { self?.addonIdle() } }
         addon.start()
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             if let self, self.addonActive, Date().timeIntervalSince(self.addonLast) > 2 { self.endAddon("frames stopped") }
         }
 
-        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: panel, queue: .main) { [weak self] _ in self?.placeMe() }
-        }
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.placeMe() }
         if UserDefaults.standard.bool(forKey: "showMe") { toggleMe() }
         // Debug: what the top of the screen looks like, so it can be checked from another machine.
         if debugMode {
@@ -602,6 +588,8 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Eyeline", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
+        // Right-clicking the video opens the same menu.
+        view.menu = menu.copy() as? NSMenu
     }
 
     @objc func togglePause() {
@@ -611,15 +599,10 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     }
 
     @objc func toggleMe() {
-        if let m = me { m.stop(); me = nil }
-        else { let m = SelfView(); me = m; m.start { [weak self] in self?.placeMe() } }
+        if let m = me { m.stop(); me = nil; view.selfTile = nil }
+        else { let m = SelfView(); me = m; m.start { [weak self] in self?.view.selfTile = m } }
         UserDefaults.standard.set(me != nil, forKey: "showMe")
         rebuildMenu()
-    }
-
-    func placeMe() {
-        guard let me, me.session.isRunning || me.panel.isVisible else { return }
-        me.place(beside: panel.isVisible ? panel.frame : nil)
     }
 
     @objc func toggleLogin() {
@@ -730,6 +713,15 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         view.show(sb)
         if !panel.isVisible { panel.orderFrontRegardless(); pinTop() }
         if debugMode { saveShown(sb) }
+    }
+
+    // Meet goes without video for a moment when it moves the call into its floating window; only hide
+    // once there has been no video for two seconds.
+    func addonIdle() {
+        let now = Date()
+        if now.timeIntervalSince(addonIdleLast) > 1.5 { addonIdleSince = now }
+        addonIdleLast = now
+        if now.timeIntervalSince(addonIdleSince) >= 2 || !addonActive { endAddon("no video") }
     }
 
     func endAddon(_ why: String) {
