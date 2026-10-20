@@ -13,6 +13,14 @@ import ServiceManagement
 import Vision
 import Network
 
+// Keep the log small: past 5 MB it moves to Eyeline.old.log at launch.
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
+if let size = try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? Int, size > 5_000_000 {
+    let old = logURL.deletingLastPathComponent().appendingPathComponent("Eyeline.old.log")
+    try? FileManager.default.removeItem(at: old)
+    try? FileManager.default.moveItem(at: logURL, to: old)
+}
+
 func log(_ msg: String) {
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
     let line = "\(Date()) \(msg)\n"
@@ -332,9 +340,11 @@ final class AddonServer {
     private var pool: CVPixelBufferPool?
     private var poolKey = ""
     private var active: ObjectIdentifier?
-    private var open = Set<ObjectIdentifier>()
-    // A Meet tab with the add-on is connected, so Meet never needs screen-capturing.
-    var meetConnected: Bool { queue.sync { !open.isEmpty } }
+    // The add-on is installed (it connected in the last 30 days): Meet is shown only through it.
+    var installed: Bool {
+        guard let seen = UserDefaults.standard.object(forKey: "addonLastSeen") as? Date else { return false }
+        return Date().timeIntervalSince(seen) < 30 * 86400
+    }
     private var activeLast = Date.distantPast
 
     func start() {
@@ -354,14 +364,7 @@ final class AddonServer {
         do { listener = try NWListener(using: params) } catch { log("add-on listener failed: \(error)"); return }
         listener?.newConnectionHandler = { [weak self] c in
             log("add-on connected")
-            let id = ObjectIdentifier(c)
-            c.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready: self?.open.insert(id)
-                case .failed, .cancelled: self?.open.remove(id)
-                default: break
-                }
-            }
+            UserDefaults.standard.set(Date(), forKey: "addonLastSeen")
             c.start(queue: self?.queue ?? .main)
             self?.receive(c)
         }
@@ -783,9 +786,9 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
                 return
             }
             var found: (CallApp, SCWindow)?
-            // With the add-on in the Meet tab, Eyeline only ever shows what the add-on sends: never a
-            // screen capture of Meet (its tiles have labels, and the window can vanish under it).
-            let addonIdle = Date().timeIntervalSince(self.addonIdleLast) < 3 || self.addon.meetConnected
+            // With the add-on installed, Eyeline only ever shows what the add-on sends: never a screen
+            // capture of Meet (its tiles have labels, and a crashed or closing tab would show instead).
+            let addonIdle = Date().timeIntervalSince(self.addonIdleLast) < 3 || self.addon.installed
             for app in callApps where !(addonIdle && app.key == "meet") {
                 let candidates = content.windows.filter(app.matches)
                 if debugMode && !candidates.isEmpty {
