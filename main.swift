@@ -1,40 +1,107 @@
 // Eyeline — shows the other person's video from a Meet, Zoom or FaceTime call
 // in a frameless window pinned to the top of the screen, right under the webcam.
 //
-// Drag: move the window · Scroll: zoom the video · Option-drag: pan the video
-// Command-scroll: resize the window · Double-click: reset the crop
+// It finds the video inside the call window by itself and sizes the window to it.
+// Drag: move · Scroll: zoom in by hand · Option-drag: pan · Command-scroll: resize
+// Double-click: back to automatic framing
 import AppKit
 import ScreenCaptureKit
 import CoreMedia
 
-// Which call window to show, in priority order, and where its video sits inside it.
+func log(_ msg: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Eyeline.log")
+    let line = "\(Date()) \(msg)\n"
+    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
+    else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+}
+
+// Which call window to show, in priority order. Floating windows (Meet's picture-in-picture,
+// Zoom's mini window) win over the main window, since the main one goes blank while they're open.
 struct CallApp {
     let key: String
     let label: String
     let matches: (SCWindow) -> Bool
-    let defaultCrop: CGRect   // unit rect of the window, origin top-left
+    let autoFrame: Bool       // look for the video tile inside the window
 }
+
+let chromeIDs = ["com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary"]
 
 let callApps: [CallApp] = [
     CallApp(key: "zoom", label: "Zoom",
             matches: { $0.owningApplication?.bundleIdentifier == "us.zoom.xos" && ($0.title ?? "").contains("Meeting") },
-            defaultCrop: CGRect(x: 0, y: 0.06, width: 1, height: 0.82)),
+            autoFrame: true),
     CallApp(key: "facetime", label: "FaceTime",
             matches: { $0.owningApplication?.bundleIdentifier == "com.apple.FaceTime" && $0.frame.height > 200 },
-            defaultCrop: CGRect(x: 0, y: 0, width: 1, height: 1)),
+            autoFrame: false),
     CallApp(key: "meet", label: "Google Meet",
             matches: { w in
-                guard let id = w.owningApplication?.bundleIdentifier, id.hasPrefix("com.google.Chrome") else { return false }
+                guard chromeIDs.contains(w.owningApplication?.bundleIdentifier ?? "") else { return false }
                 let t = w.title ?? ""
-                return t.hasPrefix("Meet - ") || t.hasPrefix("Meet – ") || t == "Picture-in-picture"
+                if w.windowLayer != 0 && w.frame.height > 150 { return true }   // Meet picture-in-picture
+                return t.hasPrefix("Meet - ") || t.hasPrefix("Meet – ")
             },
-            defaultCrop: CGRect(x: 0, y: 0.22, width: 1, height: 0.62)),
+            autoFrame: true),
 ]
+
+// Finds the biggest video tile in a frame of the call window: the tallest band of rows that are
+// mostly not the window's background color, then the columns inside that band that are.
+func findTile(in surface: IOSurface) -> CGRect? {
+    IOSurfaceLock(surface, .readOnly, nil)
+    defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+    let w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface)
+    let bpr = IOSurfaceGetBytesPerRow(surface)
+    let base = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
+    guard w > 100, h > 100 else { return nil }
+    let step = max(1, min(w, h) / 160)
+    let gw = w / step, gh = h / step
+
+    func px(_ gx: Int, _ gy: Int) -> (Int, Int, Int) {
+        let p = base + (gy * step) * bpr + (gx * step) * 4
+        return (Int(p[2]), Int(p[1]), Int(p[0]))
+    }
+    // Background = the color down the left edge of the window.
+    var rs = [Int](), gs = [Int](), bs = [Int]()
+    for gy in stride(from: gh / 4, to: gh * 3 / 4, by: 2) { let c = px(1, gy); rs.append(c.0); gs.append(c.1); bs.append(c.2) }
+    rs.sort(); gs.sort(); bs.sort()
+    let bg = (rs[rs.count / 2], gs[gs.count / 2], bs[bs.count / 2])
+
+    var grid = [Bool](repeating: false, count: gw * gh)
+    for gy in 0..<gh { for gx in 0..<gw {
+        let c = px(gx, gy)
+        grid[gy * gw + gx] = abs(c.0 - bg.0) + abs(c.1 - bg.1) + abs(c.2 - bg.2) > 24
+    } }
+
+    // Rows where at least 40% of the width is content; take the tallest run.
+    var best = (start: 0, len: 0), runStart = -1
+    for gy in 0...gh {
+        var filled = false
+        if gy < gh { var n = 0; for gx in 0..<gw where grid[gy * gw + gx] { n += 1 }; filled = Double(n) / Double(gw) > 0.4 }
+        if filled { if runStart < 0 { runStart = gy } }
+        else if runStart >= 0 { if gy - runStart > best.len { best = (runStart, gy - runStart) }; runStart = -1 }
+    }
+    guard best.len > gh / 5 else { return nil }
+
+    // Columns inside that band that are mostly content.
+    var left = -1, right = -1
+    for gx in 0..<gw {
+        var n = 0
+        for gy in best.start..<(best.start + best.len) where grid[gy * gw + gx] { n += 1 }
+        if Double(n) / Double(best.len) > 0.6 { if left < 0 { left = gx }; right = gx }
+    }
+    guard left >= 0, right - left > gw / 5 else { return nil }
+
+    // Pull in a hair so the tile's rounded corners don't show.
+    let inset = 0.006
+    let r = CGRect(x: Double(left) / Double(gw) + inset, y: Double(best.start) / Double(gh) + inset,
+                   width: Double(right - left + 1) / Double(gw) - inset * 2, height: Double(best.len) / Double(gh) - inset * 2)
+    return r
+}
 
 final class VideoView: NSView {
     var crop = CGRect(x: 0, y: 0, width: 1, height: 1) { didSet { applyCrop() } }
-    var onCropChanged: ((CGRect) -> Void)?
+    var onManualCrop: (() -> Void)?
     var onReset: (() -> Void)?
+    var onResize: (() -> Void)?
     private var panStart: NSPoint?
     private var cropAtPanStart = CGRect.zero
 
@@ -42,7 +109,7 @@ final class VideoView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        layer?.contentsGravity = .resizeAspectFill
+        layer?.contentsGravity = .resizeAspect    // never cut the edges off
         layer?.cornerRadius = 12
         layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]  // round the bottom only
         layer?.masksToBounds = true
@@ -65,7 +132,7 @@ final class VideoView: NSView {
     }
 
     private func clamp(_ r: CGRect) -> CGRect {
-        let w = min(max(r.width, 0.1), 1), h = min(max(r.height, 0.1), 1)
+        let w = min(max(r.width, 0.05), 1), h = min(max(r.height, 0.05), 1)
         return CGRect(x: min(max(r.minX, 0), 1 - w), y: min(max(r.minY, 0), 1 - h), width: w, height: h)
     }
 
@@ -86,11 +153,10 @@ final class VideoView: NSView {
         let dx = (p.x - start.x) / bounds.width * cropAtPanStart.width
         let dy = (p.y - start.y) / bounds.height * cropAtPanStart.height
         crop = clamp(cropAtPanStart.offsetBy(dx: -dx, dy: dy))
+        onManualCrop?()
     }
 
-    override func mouseUp(with event: NSEvent) {
-        if panStart != nil { panStart = nil; onCropChanged?(crop) }
-    }
+    override func mouseUp(with event: NSEvent) { panStart = nil }
 
     override func scrollWheel(with event: NSEvent) {
         if event.modifierFlags.contains(.command) { resizeWindow(by: event.scrollingDeltaY); return }
@@ -98,18 +164,18 @@ final class VideoView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         let ax = crop.minX + p.x / bounds.width * crop.width
         let ay = crop.minY + (1 - p.y / bounds.height) * crop.height
-        let w = crop.width * factor, h = crop.height * factor
-        crop = clamp(CGRect(x: ax - (ax - crop.minX) * factor, y: ay - (ay - crop.minY) * factor, width: w, height: h))
-        onCropChanged?(crop)
+        crop = clamp(CGRect(x: ax - (ax - crop.minX) * factor, y: ay - (ay - crop.minY) * factor,
+                            width: crop.width * factor, height: crop.height * factor))
+        onManualCrop?()
     }
 
     // Grow or shrink the window around its top-center, so it stays pinned under the camera.
     private func resizeWindow(by delta: CGFloat) {
         guard let win = window else { return }
         let f = win.frame
-        let factor = 1 + delta * 0.01
-        let w = min(max(f.width * factor, 200), 2400), h = w * f.height / f.width
+        let w = min(max(f.width * (1 + delta * 0.01), 200), 2400), h = w * f.height / f.width
         win.setFrame(NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h), display: true)
+        onResize?()
     }
 }
 
@@ -119,13 +185,15 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     var statusItem: NSStatusItem!
     var stream: SCStream?
     var current: (app: CallApp, window: SCWindow)?
-    var timer: Timer?
+    var latest: IOSurface?
+    var auto = true
+    var lastSeen = ""
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let screen = NSScreen.main!.frame
         let w: CGFloat = 640, h: CGFloat = 360
         panel = NSPanel(contentRect: NSRect(x: screen.midX - w / 2, y: screen.maxY - h, width: w, height: h),
-                        styleMask: [.borderless, .nonactivatingPanel, .resizable],
+                        styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         panel.level = .statusBar            // sits over the menu bar, flush with the top edge
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -138,21 +206,16 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         view = VideoView(frame: panel.contentView!.bounds)
         view.autoresizingMask = [.width, .height]
         panel.contentView = view
-        view.onCropChanged = { [weak self] crop in
-            guard let key = self?.current?.app.key else { return }
-            UserDefaults.standard.set(NSStringFromRect(crop), forKey: "crop.\(key)")
-        }
-        view.onReset = { [weak self] in
-            guard let app = self?.current?.app else { return }
-            UserDefaults.standard.removeObject(forKey: "crop.\(app.key)")
-            self?.view.crop = app.defaultCrop
-        }
+        view.onManualCrop = { [weak self] in self?.auto = false; self?.fitPanelToCrop() }
+        view.onReset = { [weak self] in self?.auto = true; self?.frameTile() }
+        view.onResize = { [weak self] in self?.pinTop() }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Eyeline")
         rebuildMenu()
 
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan() }
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan() }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in if self?.auto == true { self?.frameTile() } }
         scan()
     }
 
@@ -163,7 +226,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         menu.addItem(state)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Move to top center", action: #selector(recenter), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "Reset crop", action: #selector(resetCrop), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Frame automatically", action: #selector(resetCrop), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Eyeline", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -175,19 +238,60 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     }
     @objc func resetCrop() { view.onReset?() }
 
+    // Keeps the window glued to the top edge of the screen.
+    func pinTop() {
+        guard let s = panel.screen?.frame ?? NSScreen.main?.frame else { return }
+        var f = panel.frame
+        f.origin.y = s.maxY - f.height
+        panel.setFrame(f, display: true)
+    }
+
+    // Window takes the shape of the video, keeping its width, so nothing is cut off or letterboxed.
+    func fitPanelToCrop() {
+        guard let win = current?.window else { return }
+        let aspect = (view.crop.width * win.frame.width) / (view.crop.height * win.frame.height)
+        guard aspect.isFinite, aspect > 0.2, aspect < 5 else { return }
+        var f = panel.frame
+        let h = (f.width / aspect).rounded()
+        if abs(h - f.height) < 2 { return }
+        let top = f.maxY
+        f.size.height = h
+        f.origin.y = top - h
+        panel.setFrame(f, display: true)
+    }
+
+    func frameTile() {
+        guard let cur = current else { return }
+        var target = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if cur.app.autoFrame, let s = latest, let tile = findTile(in: s) { target = tile }
+        let c = view.crop
+        if abs(c.minX - target.minX) + abs(c.minY - target.minY) + abs(c.width - target.width) + abs(c.height - target.height) > 0.02 {
+            view.crop = target
+        }
+        fitPanelToCrop()
+    }
+
     func scan() {
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: false) { [weak self] content, error in
             guard let self else { return }
             guard let content else {
-                if let error { NSLog("Eyeline: \(error.localizedDescription)") }
+                if let error { log("no window list: \(error.localizedDescription)") }
                 return
             }
+            let seen = content.windows
+                .filter { (chromeIDs + ["us.zoom.xos", "com.apple.FaceTime"]).contains($0.owningApplication?.bundleIdentifier ?? "") && $0.frame.height > 100 }
+                .map { "\($0.owningApplication!.bundleIdentifier) layer \($0.windowLayer) |\($0.title ?? "")| \(Int($0.frame.width))x\(Int($0.frame.height))" }
+                .sorted().joined(separator: "\n")
+            if seen != self.lastSeen { self.lastSeen = seen; log("windows:\n" + seen) }
+
             var found: (CallApp, SCWindow)?
             for app in callApps {
                 let candidates = content.windows.filter(app.matches)
-                if let best = candidates.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
-                    found = (app, best); break
-                }
+                // Floating windows first, then the biggest.
+                if let best = candidates.max(by: { a, b in
+                    if (a.windowLayer != 0) != (b.windowLayer != 0) { return b.windowLayer != 0 }
+                    return a.frame.width * a.frame.height < b.frame.width * b.frame.height
+                }) { found = (app, best); break }
             }
             DispatchQueue.main.async { self.update(found) }
         }
@@ -195,7 +299,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func update(_ found: (CallApp, SCWindow)?) {
         guard let (app, win) = found else {
-            if current != nil { stop(); current = nil; panel.orderOut(nil); rebuildMenu() }
+            if current != nil { stop(); current = nil; panel.orderOut(nil); rebuildMenu(); log("call ended") }
             return
         }
         if let cur = current, cur.window.windowID == win.windowID {
@@ -204,13 +308,12 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         }
         stop()
         current = (app, win)
-        if let saved = UserDefaults.standard.string(forKey: "crop.\(app.key)") {
-            view.crop = NSRectFromString(saved)
-        } else {
-            view.crop = app.defaultCrop
-        }
+        auto = true
+        view.crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+        log("showing \(app.label): |\(win.title ?? "")| layer \(win.windowLayer)")
         start()
         panel.orderFrontRegardless()
+        pinTop()
         rebuildMenu()
     }
 
@@ -228,13 +331,12 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
     func start() {
         guard let win = current?.window else { return }
-        let filter = SCContentFilter(desktopIndependentWindow: win)
-        let s = SCStream(filter: filter, configuration: config(for: win), delegate: self)
+        let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: win), configuration: config(for: win), delegate: self)
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
-            s.startCapture { err in if let err { NSLog("Eyeline start: \(err.localizedDescription)") } }
+            s.startCapture { err in if let err { log("start failed: \(err.localizedDescription)") } }
             stream = s
-        } catch { NSLog("Eyeline: \(error.localizedDescription)") }
+        } catch { log("stream failed: \(error.localizedDescription)") }
     }
 
     func reconfigure() {
@@ -245,6 +347,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     func stop() {
         stream?.stopCapture { _ in }
         stream = nil
+        latest = nil
         view.clear()
     }
 
@@ -255,10 +358,12 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
               SCFrameStatus(rawValue: raw) == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb),
               let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+        latest = surface
         view.show(surface)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        log("stream stopped: \(error.localizedDescription)")
         DispatchQueue.main.async { self.stream = nil; self.current = nil }
     }
 }
