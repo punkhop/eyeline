@@ -15,9 +15,12 @@ if [ ! -f AppIcon.icns ]; then
   iconutil -c icns -o AppIcon.icns "$tmp/AppIcon.iconset"
 fi
 cp AppIcon.icns "$app/Contents/Resources/"
-mkdir -p "$app/Contents/Library/LaunchAgents"
-cp LaunchAgents/net.g27.eyeline.agent.plist "$app/Contents/Library/LaunchAgents/"
+# The launch agent is copied to ~/Library/LaunchAgents by the app, not registered from the bundle.
+rm -rf "$app/Contents/Library"
+cp LaunchAgents/net.g27.eyeline.agent.plist "$app/Contents/Resources/"
 swiftc -O -o "$app/Contents/MacOS/Eyeline" main.swift
-codesign --force --sign "Apple Development: rockflip@gmail.com (P2G39B87HS)" "$app"
+# Ad hoc unless CODESIGN_IDENTITY names a certificate. The old "Apple Development: rockflip@gmail.com"
+# certificate was revoked (2026-10-25), and macOS trashes anything signed with it as malware.
+codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
 touch "$app"
 echo "built $app"

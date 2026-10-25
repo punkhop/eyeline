@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>net.g27.eyeline.agent</string>
-  <key>BundleProgram</key><string>Contents/MacOS/Eyeline</string>
+  <key>Program</key><string>/Applications/Eyeline.app/Contents/MacOS/Eyeline</string>
   <key>RunAtLoad</key><true/>
   <!-- Reopen after a crash; quitting from the menu stays quit. -->
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

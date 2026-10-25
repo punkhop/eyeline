@@ -564,13 +564,6 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "eye", accessibilityDescription: "Eyeline")
-        // Opens at login through a launch agent that also reopens Eyeline if it ever crashes mid-call.
-        // (Earlier versions used a plain login item; move those over.)
-        if !UserDefaults.standard.bool(forKey: "loginAgentSet") {
-            if SMAppService.mainApp.status == .enabled { try? SMAppService.mainApp.unregister() }
-            do { try loginAgent.register() } catch { log("open at login: \(error.localizedDescription)") }
-            UserDefaults.standard.set(true, forKey: "loginAgentSet")
-        }
         rebuildMenu()
 
         addon.onFrame = { [weak self] sb, size in DispatchQueue.main.async { self?.showAddon(sb, size) } }
@@ -614,7 +607,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
         menu.addItem(.separator())
         let login = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
-        login.state = loginAgent.status == .enabled ? .on : .off
+        login.state = loginAgent.isOn ? .on : .off
         menu.addItem(login)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Eyeline", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -637,9 +630,7 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
     }
 
     @objc func toggleLogin() {
-        let svc = loginAgent
-        do { if svc.status == .enabled { try svc.unregister() } else { try svc.register() } }
-        catch { log("open at login: \(error.localizedDescription)") }
+        if loginAgent.isOn { loginAgent.off() } else { loginAgent.on() }
         rebuildMenu()
     }
 
@@ -895,7 +886,30 @@ final class Eyeline: NSObject, NSApplicationDelegate, SCStreamOutput, SCStreamDe
 
 // One Eyeline at a time. The copy the launch agent runs is the one that gets reopened after a crash, so a
 // copy opened by hand hands over to it; a launch-agent copy waits briefly for a hand-opened one to leave.
-let loginAgent = SMAppService.agent(plistName: "net.g27.eyeline.agent.plist")
+// Opens at login through a launch agent that also reopens Eyeline if it ever crashes mid-call. A plain
+// ~/Library/LaunchAgents plist, not SMAppService: the system's record of the SMAppService agent still
+// holds the revoked certificate's team and can't be reset per app, so launchd refused every ad hoc build.
+struct LoginAgent {
+    let label = "net.g27.eyeline.agent"
+    var plist: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
+    var isOn: Bool { FileManager.default.fileExists(atPath: plist.path) }
+    func on() {
+        guard let src = Bundle.main.url(forResource: label, withExtension: "plist") else { return log("open at login: plist missing") }
+        try? FileManager.default.removeItem(at: plist)
+        do { try FileManager.default.copyItem(at: src, to: plist) } catch { return log("open at login: \(error.localizedDescription)") }
+        launchctl("bootstrap", "gui/\(getuid())", plist.path)
+    }
+    // Quitting stays quit, so the running copy is left alone; it just won't open at the next login.
+    func off() { try? FileManager.default.removeItem(at: plist) }
+    @discardableResult func launchctl(_ args: String...) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        try? p.run(); p.waitUntilExit()
+        return p.terminationStatus
+    }
+}
+let loginAgent = LoginAgent()
 let fromAgent = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "net.g27.eyeline.agent"
 func otherCopies() -> [NSRunningApplication] {
     NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "net.g27.eyeline")
@@ -906,13 +920,14 @@ if fromAgent {
     otherCopies().forEach { $0.terminate() }
 } else {
     if !otherCopies().isEmpty { exit(0) }
-    if loginAgent.status == .enabled {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["kickstart", "gui/\(getuid())/net.g27.eyeline.agent"]
-        try? p.run(); p.waitUntilExit()
-        if p.terminationStatus == 0 { exit(0) }
+    // Earlier versions used a plain login item, then an SMAppService agent; move those over, once.
+    if !UserDefaults.standard.bool(forKey: "loginAgentPlist") {
+        try? SMAppService.mainApp.unregister()
+        try? SMAppService.agent(plistName: "\(loginAgent.label).plist").unregister()
+        loginAgent.on()
+        UserDefaults.standard.set(true, forKey: "loginAgentPlist")
     }
+    if loginAgent.isOn, loginAgent.launchctl("kickstart", "gui/\(getuid())/\(loginAgent.label)") == 0 { exit(0) }
 }
 
 let app = NSApplication.shared
